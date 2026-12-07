@@ -65,6 +65,7 @@
 import fnmatch
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -114,6 +115,17 @@ CHECK_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 # 读 .strm 时只取前 N 字节：内容就是一行 URL，远小于这个值
 STRM_READ_BYTES = 512
+
+# 路径式 115 分享（NanShare 新版另一种写法）：
+#   /api/share115/<share_code>/<hash>/<receive_code>/<file_id>
+# receive_code 可能为空（URL 里是连续两个斜杠），file_id 可能缺省。
+_SHARE115_PATH_RE = re.compile(
+    r"/api/share115/"
+    r"(?P<code>[A-Za-z0-9]+)/"
+    r"[A-Za-z0-9_-]+/"
+    r"(?P<receive>[A-Za-z0-9]*)"
+    r"(?:/(?P<file_id>\d+))?"
+)
 # 每个分享在「检测快照」里保留的样本路径条数（落库体积的闸门，只用于展示）
 SAMPLE_PER_SHARE = 10
 # 🔴 清理时按需重扫、每个分享最多抓多少条**完整**路径。
@@ -509,6 +521,10 @@ def _parse_strm_share(text: str) -> Optional[Dict[str, str]]:
 
         http://172.17.0.1:8115/api/?share_code=<分享码>&id=<文件id>&receive_code=<提取码>
 
+    另兼容路径式（NanShare 新版）::
+
+        /api/share115/<share_code>/<hash>/<receive_code>/<file_id>
+
     解析刻意写得很宽松：只要 query 里有 ``share_code`` 就认，``id`` /
     ``receive_code`` 缺了也照样返回（后面的检测能区分「缺访问码」）。
 
@@ -527,6 +543,15 @@ def _parse_strm_share(text: str) -> Optional[Dict[str, str]]:
             line = candidate.strip()
             break
     if not line:
+        # 路径式：/api/share115/<share_code>/<hash>/<receive_code>/<file_id>
+        for candidate in raw.splitlines():
+            m = _SHARE115_PATH_RE.search(candidate)
+            if m:
+                return {
+                    "share_code": m.group("code"),
+                    "file_id": (m.group("file_id") or "").strip(),
+                    "receive_code": (m.group("receive") or "").strip(),
+                }
         return None
 
     if "?" in line:
@@ -850,7 +875,7 @@ class StrmEmptyDirMonitor(_PluginBase):
     # 插件图标
     plugin_icon = "world.png"
     # 插件版本
-    plugin_version = "1.1.3"
+    plugin_version = "1.1.4"
     # 插件作者
     plugin_author = "Desire5864"
     # 作者主页
