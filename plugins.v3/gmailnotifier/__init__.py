@@ -25,6 +25,8 @@ import os
 import re
 import socket
 import ssl
+import threading
+import time
 from datetime import datetime
 from email.header import decode_header
 from typing import Any, Dict, List, Optional, Tuple
@@ -42,6 +44,17 @@ MAILS_KEY = "mails"            # 最近邮件列表（新的在前）
 MAIL_KEEP = 50                 # 本地最多保留多少封
 BODY_KEEP = 3000               # 每封正文最多存多少字符
 NOTIFY_BODY_CHARS = 300        # 通知里正文摘要长度
+
+# 实时模式（IMAP IDLE）参数
+# 实测 Gmail 接受 IDLE（回 `+ idling`），但有两条硬限制，必须自己兜住：
+#   · 服务器约 29 分钟会断开 IDLE 会话 —— 这里 25 分钟主动重建一次；
+#   · 单次 readline 若永久阻塞，线程会既不干活也不响应停止 —— 每次等待 30 秒就
+#     DONE 重进 IDLE，既能及时退出，也顺便把「代理空闲断链」暴露出来。
+IDLE_WAIT_SECONDS = 30
+IDLE_RECONNECT_SECONDS = 25 * 60
+IDLE_BACKOFF_MAX = 300
+# 实时模式开启时，轮询退化为兜底（IDLE 线程万一挂了还能收到）
+FALLBACK_INTERVAL_MINUTES = 30
 
 ICON_NAME = "gmail.png"
 ICON_DIR = "/public/plugin_icon"
@@ -279,7 +292,7 @@ class GmailNotifier(_PluginBase):
     plugin_name = "Gmail新邮件提醒"
     plugin_desc = "定时检查 Gmail 收件箱，新邮件推送到通知渠道，详情页可查看邮件正文。"
     plugin_icon = ICON_NAME
-    plugin_version = "1.0.0"
+    plugin_version = "1.1.0"
     plugin_author = "Desire5864"
     author_url = "https://github.com/Desire5864"
     plugin_config_prefix = "gmailnotifier_"
@@ -305,6 +318,16 @@ class GmailNotifier(_PluginBase):
     _last_error: str = ""
     _last_summary: str = ""
 
+    # 实时（IDLE）相关
+    _realtime: bool = True
+    _idle_thread: Optional[threading.Thread] = None
+    _idle_stop: Optional[threading.Event] = None
+    _idle_sock = None
+    _idle_state: str = "未启动"
+    _idle_connected_at: Optional[str] = None
+    _idle_events: int = 0
+    _check_lock: Optional[threading.Lock] = None
+
     # ------------------------------------------------------------ 生命周期
 
     def init_plugin(self, config: dict = None) -> None:
@@ -327,6 +350,12 @@ class GmailNotifier(_PluginBase):
         self._use_proxy = True
         self._proxy = ""
         self._last_error = ""
+        self._realtime = True
+        self._idle_state = "未启动"
+        self._idle_connected_at = None
+        self._idle_events = 0
+        if self._check_lock is None:
+            self._check_lock = threading.Lock()
 
         if not config:
             return
@@ -357,6 +386,7 @@ class GmailNotifier(_PluginBase):
         self._keyword = str(config.get("keyword") or "").strip()
         self._use_proxy = bool(config.get("use_proxy", True))
         self._proxy = str(config.get("proxy") or "").strip()
+        self._realtime = bool(config.get("realtime", True))
 
         cursor = self.get_data(CURSOR_KEY) or {}
         self._last_check = cursor.get("at") or None
@@ -380,9 +410,14 @@ class GmailNotifier(_PluginBase):
                     "keyword": self._keyword,
                     "use_proxy": self._use_proxy,
                     "proxy": self._proxy,
+                    "realtime": self._realtime,
                     "run_once": False,
                 }
             )
+
+        # 实时模式：起 IDLE 长连接线程（放在最后，失败不影响插件加载）
+        if self._enabled and self._user and self._password and self._realtime:
+            self.__start_idle()
 
     def get_state(self) -> bool:
         return self._enabled
@@ -392,21 +427,29 @@ class GmailNotifier(_PluginBase):
         return []
 
     def get_service(self) -> List[Dict[str, Any]]:
-        """注册定时检查。"""
+        """注册定时检查。
+
+        实时模式下 IDLE 负责秒级推送，这里的轮询退化成「兜底」：
+        间隔不小于 :data:`FALLBACK_INTERVAL_MINUTES`，避免 IDLE 正常时白登录。
+        """
         if self._enabled and self._user and self._password:
+            minutes = self._interval
+            if self._realtime:
+                minutes = max(FALLBACK_INTERVAL_MINUTES, self._interval)
             return [
                 {
                     "id": PLUGIN_ID,
                     "name": "Gmail新邮件提醒",
                     "trigger": "interval",
                     "func": self.check_mail,
-                    "kwargs": {"minutes": self._interval},
+                    "kwargs": {"minutes": minutes},
                 }
             ]
         return []
 
     def stop_service(self) -> None:
-        return None
+        """停止（含停掉 IDLE 长连接线程）。"""
+        self.__stop_idle()
 
     def get_api(self) -> List[Dict[str, Any]]:
         return [
@@ -596,6 +639,29 @@ class GmailNotifier(_PluginBase):
                                 "props": {"cols": 12, "md": 4},
                                 "content": [
                                     {"component": "VSwitch",
+                                     "props": {"model": "realtime", "label": "实时模式（IMAP IDLE）"}}
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 8},
+                                "content": [
+                                    {"component": "VAlert",
+                                     "props": {"type": "info", "variant": "tonal", "density": "compact",
+                                                "text": "开启后维持长连接，新邮件 1-2 秒内推送；"
+                                                        "关闭则退回下面的定时轮询。实时模式下轮询自动降为 30 分钟兜底。"}}
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {"component": "VSwitch",
                                      "props": {"model": "use_proxy", "label": "走面板代理"}}
                                 ],
                             },
@@ -658,6 +724,7 @@ class GmailNotifier(_PluginBase):
             "keyword": "",
             "use_proxy": True,
             "proxy": "",
+            "realtime": True,
             "run_once": False,
         }
 
@@ -684,8 +751,11 @@ class GmailNotifier(_PluginBase):
                         "variant": "tonal",
                         "class": "mb-2",
                         "text": f"账号：{self._user or '未配置'}；文件夹：{self._folder}；"
-                                f"间隔：{self._interval} 分钟；"
                                 f"代理：{self.__proxy_text()}；"
+                                f"轮询：{self._interval} 分钟"
+                                + (f"（实时模式下降为 {max(FALLBACK_INTERVAL_MINUTES, self._interval)} 分钟兜底）"
+                                   if self._realtime else "")
+                                + f"\n实时：{self.__realtime_text()}；"
                                 f"最近检查：{self._last_check or '尚未检查'}；"
                                 f"本地记录：{len(mails)} 封",
                     },
@@ -814,7 +884,7 @@ class GmailNotifier(_PluginBase):
     # ------------------------------------------------------------ 核心逻辑
 
     def check_mail(self, manual: bool = False) -> Dict[str, Any]:
-        """检查一次新邮件。
+        """检查一次新邮件（带并发保护：IDLE 线程与定时任务可能同时触发）。
 
         :param manual: 手动触发时忽略「未启用」
         :return: {"ok": bool, "message": str, ...}
@@ -825,6 +895,18 @@ class GmailNotifier(_PluginBase):
             self._last_error = "未配置 Gmail 地址或应用专用密码"
             return {"ok": False, "message": self._last_error}
 
+        lock = self._check_lock
+        if lock is None:
+            lock = self._check_lock = threading.Lock()
+        if not lock.acquire(blocking=False):
+            # 已有一轮在跑：直接返回，避免两路同时登录（Gmail 对并发连接敏感）
+            return {"ok": True, "message": "上一轮检查尚未结束", "busy": True}
+        try:
+            return self.__check_mail_locked(manual)
+        finally:
+            lock.release()
+
+    def __check_mail_locked(self, manual: bool = False) -> Dict[str, Any]:
         imap = None
         try:
             imap = self.__open_imap()
@@ -904,7 +986,148 @@ class GmailNotifier(_PluginBase):
             except Exception:  # noqa: BLE001
                 pass
 
+    # ------------------------------------------------------------ 实时（IDLE）
+
+    def __start_idle(self) -> None:
+        """启动 IDLE 长连接线程（幂等）。"""
+        if self._idle_thread is not None and self._idle_thread.is_alive():
+            return
+        self._idle_stop = threading.Event()
+        self._idle_state = "连接中"
+        self._idle_connected_at = None
+        thread = threading.Thread(
+            target=self.__idle_loop,
+            name=f"{PLUGIN_ID}-idle",
+            daemon=True,
+        )
+        self._idle_thread = thread
+        thread.start()
+        logger.info("Gmail新邮件提醒：实时模式已启动（IMAP IDLE 长连接）")
+
+    def __stop_idle(self) -> None:
+        """停掉 IDLE 线程（重载/停用/卸载都会走这里）。
+
+        只设 event 不够：线程可能正卡在 ``readline()`` 上等服务器推事件，
+        最长要等一个 IDLE_WAIT 周期。所以这里**直接关掉它的 socket**，
+        让阻塞读立刻抛错退出。
+        """
+        if self._idle_stop is not None:
+            self._idle_stop.set()
+        sock = self._idle_sock
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:  # noqa: BLE001
+                pass
+        thread = self._idle_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=5)
+            if thread.is_alive():
+                logger.warning("Gmail新邮件提醒：IDLE 线程 5 秒内未退出，随下次重载回收")
+        self._idle_thread = None
+        self._idle_stop = None
+        self._idle_sock = None
+        if self._idle_state not in ("未启动", "未启用"):
+            self._idle_state = "已停止"
+
+    def __idle_loop(self) -> None:
+        """外层循环：断开就指数退避重连，直到被要求停止。"""
+        backoff = 5
+        while not self._idle_stop.is_set():
+            try:
+                self.__idle_session()
+                backoff = 5
+            except Exception as err:  # noqa: BLE001
+                if self._idle_stop.is_set():
+                    break
+                self._idle_state = "重连中"
+                logger.warning(
+                    f"Gmail新邮件提醒：IDLE 断开，{backoff}s 后重连：{type(err).__name__}: {err}"
+                )
+                if self._idle_stop.wait(backoff):
+                    break
+                backoff = min(backoff * 2, IDLE_BACKOFF_MAX)
+        self._idle_state = "已停止"
+
+    def __idle_session(self) -> None:
+        """一次完整会话：登录 → 反复 IDLE 等待 → 到 25 分钟主动重建。"""
+        imap = self.__open_imap()
+        self._idle_sock = imap.sock
+        try:
+            imap.login(self._user, self._password)
+            mailbox = f'"{self._folder}"' if " " in self._folder else self._folder
+            imap.select(mailbox, readonly=True)
+            self._idle_state = "监听中"
+            self._idle_connected_at = datetime.now().strftime("%H:%M:%S")
+            logger.info(f"Gmail新邮件提醒：IDLE 已连接（{self._folder}），开始监听新邮件")
+
+            started = time.time()
+            while not self._idle_stop.is_set():
+                if time.time() - started >= IDLE_RECONNECT_SECONDS:
+                    logger.info("Gmail新邮件提醒：IDLE 已满 25 分钟，主动重建连接")
+                    break
+                if self.__idle_wait(imap):
+                    self._idle_events += 1
+                    logger.info("Gmail新邮件提醒：IDLE 收到新邮件信号，开始拉取")
+                    self.check_mail(manual=False)
+        finally:
+            try:
+                imap.logout()
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                self._idle_sock = None
+                self._idle_state = "未连接"
+
+    def __idle_wait(self, imap) -> bool:
+        """发一次 IDLE，等 ``EXISTS``；单次最多 :data:`IDLE_WAIT_SECONDS` 秒。
+
+        用「短等待 + DONE + 重进 IDLE」代替一次挂 29 分钟：
+        · 线程能在一个等待周期内响应停止；
+        · 代理空闲断链会在下一次等待里暴露，不会静默挂死。
+        """
+        tag = imap._new_tag()
+        imap.send(tag + b" IDLE\r\n")
+        # 用 5 秒粒度轮询检查停止标志，避免卡到整个 IDLE_WAIT 周期
+        imap.sock.settimeout(5)
+        first = imap.readline()
+        if not first.startswith(b"+"):
+            raise OSError(f"IDLE 未被接受：{first[:60]!r}")
+
+        got_mail = False
+        deadline = time.time() + IDLE_WAIT_SECONDS
+        try:
+            while time.time() < deadline and not self._idle_stop.is_set():
+                try:
+                    line = imap.readline()
+                except (socket.timeout, TimeoutError):
+                    continue
+                if not line:
+                    raise OSError("IDLE 连接被对端关闭")
+                upper = line.upper()
+                if b"EXISTS" in upper or b"RECENT" in upper:
+                    got_mail = True
+                    break
+        finally:
+            # 退出 IDLE 必须发 DONE，否则连接无法继续使用
+            try:
+                imap.send(b"DONE\r\n")
+                imap.sock.settimeout(10)
+                imap.readline()
+            except Exception:  # noqa: BLE001
+                pass
+        return got_mail
+
     # ------------------------------------------------------------ 内部实现
+
+    def __realtime_text(self) -> str:
+        """页面状态条里的实时模式描述。"""
+        if not self._realtime:
+            return "关闭（仅定时轮询）"
+        state = self._idle_state or "未启动"
+        if self._idle_connected_at and state == "监听中":
+            return f"{state}（自 {self._idle_connected_at}，已触发 {self._idle_events} 次）"
+        return f"{state}（已触发 {self._idle_events} 次）"
 
     def __proxy_text(self) -> str:
         """状态条里的代理描述。"""
