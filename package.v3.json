@@ -334,7 +334,7 @@
     "name": "Gmail新邮件提醒",
     "description": "定时通过 IMAP 检查 Gmail 收件箱（支持 HTTP CONNECT 代理），新邮件推送到通知渠道，详情页可查看发件人/主题/正文。",
     "labels": "工具",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "icon": "gmail.png",
     "author": "Desire5864",
     "level": 1,
