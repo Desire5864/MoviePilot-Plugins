@@ -292,7 +292,7 @@ class GmailNotifier(_PluginBase):
     plugin_name = "Gmail新邮件提醒"
     plugin_desc = "定时检查 Gmail 收件箱，新邮件推送到通知渠道，详情页可查看邮件正文。"
     plugin_icon = ICON_NAME
-    plugin_version = "1.1.0"
+    plugin_version = "1.1.1"
     plugin_author = "Desire5864"
     author_url = "https://github.com/Desire5864"
     plugin_config_prefix = "gmailnotifier_"
@@ -457,6 +457,7 @@ class GmailNotifier(_PluginBase):
                 "path": "/check",
                 "endpoint": self.api_check,
                 "methods": ["GET"],
+                "auth": "bear",
                 "summary": "立即检查新邮件",
                 "description": "登录 IMAP 拉取一次，有新邮件则推送通知。",
             },
@@ -464,6 +465,7 @@ class GmailNotifier(_PluginBase):
                 "path": "/clear",
                 "endpoint": self.api_clear,
                 "methods": ["GET"],
+                "auth": "bear",
                 "summary": "清空本地邮件记录",
                 "description": "只清插件本地缓存，不动邮箱里的邮件。",
             },

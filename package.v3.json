@@ -334,12 +334,13 @@
     "name": "Gmail新邮件提醒",
     "description": "定时通过 IMAP 检查 Gmail 收件箱（支持 HTTP CONNECT 代理），新邮件推送到通知渠道，详情页可查看发件人/主题/正文。",
     "labels": "工具",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "icon": "gmail.png",
     "author": "Desire5864",
     "level": 1,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.1.1": "修复详情页「立即检查」「清空本地记录」点击后跳转 MP 登录页：V3 插件 API 默认按 apikey 鉴权，而面板前端按钮只带登录 JWT，导致 401 被前端拦截器重定向到登录页。两处 API 显式声明 auth=\"bear\"（verify_token 同时兼容 JWT / API Key / API Token），按钮恢复正常。",
       "v1.1.0": "新增实时模式（IMAP IDLE）：维持长连接，服务器有新邮件时立即推送，延迟 1-2 秒；每 25 分钟主动重建连接（Gmail 约 29 分钟断一次），断开后指数退避重连；实时模式下定时轮询自动降为 30 分钟兜底，IDLE 挂掉也不会漏信；详情页显示实时状态（监听中/重连中/已停止）与触发次数。实测 Gmail 返回 `+ idling` 支持 IDLE。",
       "v1.0.0": "初始版本：IMAP + 应用专用密码拉取 Gmail 新邮件（无需 OAuth）；首次启用只记录 UID 游标、不补发历史；支持 HTTP CONNECT 代理（国内直连 Gmail 993 不通，需走面板 PROXY_HOST）；通知含发件人/时间/正文摘要，详情页展示最近邮件正文；支持关键词过滤、检查后标记已读（默认不标记）、每轮处理上限。"
     }
