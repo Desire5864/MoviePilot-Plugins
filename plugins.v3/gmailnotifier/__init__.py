@@ -54,6 +54,10 @@ NOTIFY_BODY_CHARS = 300        # 通知里正文摘要长度
 IDLE_WAIT_SECONDS = 30
 IDLE_RECONNECT_SECONDS = 25 * 60
 IDLE_BACKOFF_MAX = 300
+# 连不上时先等这么久重试一次，两次都失败才发「检查失败」通知。
+# 目的：代理节点抖动几十秒（实测 18:18 那次断了 46 秒）是常态，不该惊动用户。
+RETRY_DELAY_SECONDS = 5
+RETRY_ATTEMPTS = 2
 # 实时模式开启时，轮询退化为兜底（IDLE 线程万一挂了还能收到）
 FALLBACK_INTERVAL_MINUTES = 30
 
@@ -293,7 +297,7 @@ class GmailNotifier(_PluginBase):
     plugin_name = "Gmail新邮件提醒"
     plugin_desc = "定时检查 Gmail 收件箱，新邮件推送到通知渠道，详情页可查看邮件正文。"
     plugin_icon = ICON_NAME
-    plugin_version = "1.1.2"
+    plugin_version = "1.1.3"
     plugin_author = "Desire5864"
     author_url = "https://github.com/Desire5864"
     plugin_config_prefix = "gmailnotifier_"
@@ -963,16 +967,31 @@ class GmailNotifier(_PluginBase):
 
     def __check_mail_locked(self, manual: bool = False) -> Dict[str, Any]:
         imap = None
-        try:
-            imap = self.__open_imap()
-            imap.login(self._user, self._password)
-        except imaplib.IMAP4.error as err:
-            self._last_error = f"登录失败：{err}（确认已开启两步验证并使用应用专用密码）"
-            logger.warning(f"Gmail新邮件提醒：{self._last_error}")
-            return self.__fail_notify(self._last_error)
-        except (socket.timeout, OSError, ssl.SSLError) as err:
-            self._last_error = f"连接 {self._host}:{self._port} 失败：{err}（检查代理是否可用）"
-            logger.warning(f"Gmail新邮件提醒：{self._last_error}")
+        err_text = ""
+        for attempt in range(1, RETRY_ATTEMPTS + 1):
+            try:
+                imap = self.__open_imap()
+                imap.login(self._user, self._password)
+                break
+            except imaplib.IMAP4.error as err:
+                err_text = f"登录失败：{err}（确认已开启两步验证并使用应用专用密码）"
+            except (socket.timeout, OSError, ssl.SSLError) as err:
+                err_text = f"连接 {self._host}:{self._port} 失败：{err}（检查代理是否可用）"
+            if imap is not None:
+                try:
+                    imap.logout()
+                except Exception:  # noqa: BLE001
+                    pass
+                imap = None
+            if attempt < RETRY_ATTEMPTS:
+                logger.info(
+                    f"Gmail新邮件提醒：第 {attempt} 次连接失败（{err_text}），"
+                    f"{RETRY_DELAY_SECONDS} 秒后重试"
+                )
+                time.sleep(RETRY_DELAY_SECONDS)
+                continue
+            self._last_error = err_text
+            logger.warning(f"Gmail新邮件提醒：{self._last_error}（已重试 {RETRY_ATTEMPTS - 1} 次）")
             return self.__fail_notify(self._last_error)
 
         try:
