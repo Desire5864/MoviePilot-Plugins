@@ -41,6 +41,7 @@ from app.sdk.plugin import _PluginBase
 PLUGIN_ID = "GmailNotifier"
 CURSOR_KEY = "cursor"          # {"uid": int, "at": str}
 MAILS_KEY = "mails"            # 最近邮件列表（新的在前）
+MANUAL_KEY = "last_manual"     # 面板手动检查结果 {"at","msg","ok"}
 MAIL_KEEP = 50                 # 本地最多保留多少封
 BODY_KEEP = 3000               # 每封正文最多存多少字符
 NOTIFY_BODY_CHARS = 300        # 通知里正文摘要长度
@@ -292,7 +293,7 @@ class GmailNotifier(_PluginBase):
     plugin_name = "Gmail新邮件提醒"
     plugin_desc = "定时检查 Gmail 收件箱，新邮件推送到通知渠道，详情页可查看邮件正文。"
     plugin_icon = ICON_NAME
-    plugin_version = "1.1.1"
+    plugin_version = "1.1.2"
     plugin_author = "Desire5864"
     author_url = "https://github.com/Desire5864"
     plugin_config_prefix = "gmailnotifier_"
@@ -317,6 +318,10 @@ class GmailNotifier(_PluginBase):
     _last_check: Optional[str] = None
     _last_error: str = ""
     _last_summary: str = ""
+    # 面板「立即检查」的结果（会落盘，重开详情页仍能看到）
+    _last_manual_at: str = ""
+    _last_manual_msg: str = ""
+    _last_manual_ok: bool = True
 
     # 实时（IDLE）相关
     _realtime: bool = True
@@ -390,6 +395,11 @@ class GmailNotifier(_PluginBase):
 
         cursor = self.get_data(CURSOR_KEY) or {}
         self._last_check = cursor.get("at") or None
+
+        manual = self.get_data(MANUAL_KEY) or {}
+        self._last_manual_at = manual.get("at") or ""
+        self._last_manual_msg = manual.get("msg") or ""
+        self._last_manual_ok = bool(manual.get("ok", True))
 
         if config.get("run_once"):
             logger.info("Gmail新邮件提醒：立即执行一次检查")
@@ -779,6 +789,26 @@ class GmailNotifier(_PluginBase):
                 }],
             })
 
+        # 上一次手动操作的结果（点「立即检查」/「清空记录」后写在这里）
+        if self._last_manual_at:
+            page.append({
+                "component": "VRow",
+                "content": [{
+                    "component": "VCol",
+                    "props": {"cols": 12},
+                    "content": [{
+                        "component": "VAlert",
+                        "props": {
+                            "type": "success" if self._last_manual_ok else "warning",
+                            "variant": "tonal",
+                            "density": "compact",
+                            "class": "mb-2",
+                            "text": f"上次操作：{self._last_manual_at} · {self._last_manual_msg}",
+                        },
+                    }],
+                }],
+            })
+
         # 按钮
         page.append({
             "component": "VRow",
@@ -795,6 +825,7 @@ class GmailNotifier(_PluginBase):
                             "api": f"plugin/{PLUGIN_ID}/check",
                             "method": "get",
                             "params": {},
+                            "feedback": "all",
                         }},
                     },
                     {
@@ -806,6 +837,7 @@ class GmailNotifier(_PluginBase):
                             "api": f"plugin/{PLUGIN_ID}/clear",
                             "method": "get",
                             "params": {},
+                            "feedback": "all",
                         }},
                     },
                 ],
@@ -871,17 +903,38 @@ class GmailNotifier(_PluginBase):
 
     @_api_envelope
     def api_check(self) -> Dict[str, Any]:
-        """立即检查一次。"""
+        """立即检查一次（手动）：结果写日志 + 落盘，详情页可见。"""
+        logger.info("Gmail新邮件提醒：面板触发「立即检查」")
         result = self.check_mail(manual=True)
-        return {"success": bool(result.get("ok")),
-                "message": result.get("message") or "",
-                "data": result}
+        ok = bool(result.get("ok"))
+        raw = result.get("message") or ""
+        new = int(result.get("new") or 0)
+        if ok and not result.get("busy"):
+            message = f"检查完成：{raw}" if raw else "检查完成"
+            if new:
+                message += f"（已推送 {new} 条通知）"
+        else:
+            message = raw or "检查未完成"
+        self._last_manual_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self._last_manual_msg = message
+        self._last_manual_ok = ok
+        self.save_data(MANUAL_KEY, {"at": self._last_manual_at,
+                                    "msg": message, "ok": ok})
+        logger.info(f"Gmail新邮件提醒：立即检查结果 → {message}")
+        return {"success": ok, "message": message, "data": result}
 
     @_api_envelope
     def api_clear(self) -> Dict[str, Any]:
         """清空本地记录（不动邮箱）。"""
         self.save_data(MAILS_KEY, [])
-        return {"success": True, "message": "已清空本地邮件记录", "data": None}
+        message = "已清空本地邮件记录"
+        self._last_manual_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self._last_manual_msg = message
+        self._last_manual_ok = True
+        self.save_data(MANUAL_KEY, {"at": self._last_manual_at,
+                                    "msg": message, "ok": True})
+        logger.info(f"Gmail新邮件提醒：{message}")
+        return {"success": True, "message": message, "data": None}
 
     # ------------------------------------------------------------ 核心逻辑
 
