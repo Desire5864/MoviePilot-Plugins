@@ -61,6 +61,11 @@ RETRY_ATTEMPTS = 2
 # 实时模式开启时，轮询退化为兜底（IDLE 线程万一挂了还能收到）
 FALLBACK_INTERVAL_MINUTES = 30
 
+# AI 翻译（走面板 LLM 配置：OpenAI 兼容 /chat/completions）
+TRANSLATE_MAX_CHARS = 1500      # 单封最多翻多少字（控制 token）
+TRANSLATE_TIMEOUT = 20          # 秒；超时就不翻译，别拖住检查
+TRANSLATE_CJK_RATIO = 0.05      # 中文字符占比低于此值才认为是英文邮件
+
 ICON_NAME = "gmail.png"
 ICON_DIR = "/public/plugin_icon"
 # 128x128 PNG：Gmail 红圆底 + 白色信封
@@ -297,7 +302,7 @@ class GmailNotifier(_PluginBase):
     plugin_name = "Gmail新邮件提醒"
     plugin_desc = "定时检查 Gmail 收件箱，新邮件推送到通知渠道，详情页可查看邮件正文。"
     plugin_icon = ICON_NAME
-    plugin_version = "1.1.3"
+    plugin_version = "1.2.0"
     plugin_author = "Desire5864"
     author_url = "https://github.com/Desire5864"
     plugin_config_prefix = "gmailnotifier_"
@@ -318,6 +323,12 @@ class GmailNotifier(_PluginBase):
     _keyword: str = ""
     _use_proxy: bool = True
     _proxy: str = ""
+
+    # AI 翻译
+    _translate: bool = False
+    _translate_max_chars: int = TRANSLATE_MAX_CHARS
+    _translate_model: str = ""
+    _last_translate_error: str = ""
 
     _last_check: Optional[str] = None
     _last_error: str = ""
@@ -395,6 +406,14 @@ class GmailNotifier(_PluginBase):
         self._keyword = str(config.get("keyword") or "").strip()
         self._use_proxy = bool(config.get("use_proxy", True))
         self._proxy = str(config.get("proxy") or "").strip()
+        self._translate = bool(config.get("translate"))
+        try:
+            self._translate_max_chars = min(4000, max(200, int(config.get("translate_max_chars")
+                                                               or TRANSLATE_MAX_CHARS)))
+        except (TypeError, ValueError):
+            self._translate_max_chars = TRANSLATE_MAX_CHARS
+        self._translate_model = str(config.get("translate_model") or "").strip()
+        self._last_translate_error = ""
         self._realtime = bool(config.get("realtime", True))
 
         cursor = self.get_data(CURSOR_KEY) or {}
@@ -425,6 +444,9 @@ class GmailNotifier(_PluginBase):
                     "use_proxy": self._use_proxy,
                     "proxy": self._proxy,
                     "realtime": self._realtime,
+                    "translate": self._translate,
+                    "translate_max_chars": self._translate_max_chars,
+                    "translate_model": self._translate_model,
                     "run_once": False,
                 }
             )
@@ -715,6 +737,47 @@ class GmailNotifier(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
+                                "props": {"cols": 12},
+                                "content": [
+                                    {"component": "VSwitch",
+                                     "props": {"model": "translate",
+                                               "label": "启用 AI 翻译（英文邮件→中文）",
+                                               "hint": "复用面板 LLM 配置；只翻英文邮件，同一封只翻一次"}}
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {"component": "VTextField",
+                                     "props": {"model": "translate_max_chars",
+                                               "label": "单封最多翻译字数",
+                                               "type": "number",
+                                               "hint": f"默认 {TRANSLATE_MAX_CHARS}，范围 200~4000"}}
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {"component": "VTextField",
+                                     "props": {"model": "translate_model",
+                                               "label": "翻译模型（可选）",
+                                               "hint": "留空使用面板 LLM_MODEL"}}
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
                                 "props": {"cols": 12, "md": 4},
                                 "content": [
                                     {"component": "VSwitch",
@@ -741,6 +804,9 @@ class GmailNotifier(_PluginBase):
             "use_proxy": True,
             "proxy": "",
             "realtime": True,
+            "translate": False,
+            "translate_max_chars": TRANSLATE_MAX_CHARS,
+            "translate_model": "",
             "run_once": False,
         }
 
@@ -869,6 +935,7 @@ class GmailNotifier(_PluginBase):
             sender = item.get("from") or "（未知发件人）"
             when = item.get("date") or item.get("received") or ""
             body = item.get("body") or ""
+            translated = item.get("translated") or ""
             size = item.get("size") or 0
             page.append({
                 "component": "VRow",
@@ -896,7 +963,16 @@ class GmailNotifier(_PluginBase):
                                           "style": "white-space:pre-wrap; line-height:1.7;"},
                                 "text": body[:1500] + ("\n…" if len(body) > 1500 else ""),
                             },
-                        ],
+                        ] + ([
+                            {"component": "VDivider", "props": {"class": "my-2"}},
+                            {
+                                "component": "VCardText",
+                                "props": {"class": "text-body-2",
+                                          "style": "white-space:pre-wrap; line-height:1.7; opacity:0.85;"},
+                                "text": "🤖 AI 译文\n" + translated[:1500]
+                                        + ("\n…" if len(translated) > 1500 else ""),
+                            },
+                        ] if translated else []),
                     }],
                 }],
             })
@@ -1031,6 +1107,7 @@ class GmailNotifier(_PluginBase):
                 max_seen = max(max_seen, uid)
                 if not self.__match_keyword(item):
                     continue
+                self.__attach_translation(item)
                 fetched.append(item)
 
             if fetched:
@@ -1284,20 +1361,98 @@ class GmailNotifier(_PluginBase):
         hay = f"{item.get('subject', '')}\n{item.get('body', '')}"
         return bool(pattern.search(hay))
 
+    # ------------------------------------------------------------ AI 翻译
+
+    @staticmethod
+    def __looks_english(text: str) -> bool:
+        """判断是否值得翻译：中文字符占比低于阈值、且拉丁字母足够多。"""
+        sample = (text or "").strip()
+        if len(sample) < 20:
+            return False
+        cjk = sum(1 for ch in sample if "\u4e00" <= ch <= "\u9fff")
+        letters = sum(1 for ch in sample if ch.isascii() and ch.isalpha())
+        if letters < 20:
+            return False
+        return cjk / len(sample) < TRANSLATE_CJK_RATIO
+
+    def _note_translate_error(self, message: str) -> None:
+        """同一条错误只记一次日志，避免每封邮件都刷一遍。"""
+        if message != self._last_translate_error:
+            self._last_translate_error = message
+            logger.warning(f"Gmail新邮件提醒：AI 翻译失败：{message}")
+
+    def __translate_text(self, text: str) -> str:
+        """调用面板 LLM（OpenAI 兼容 chat/completions）英译中；失败返回空串。"""
+        if not self._translate or not self.__looks_english(text):
+            return ""
+        base = (getattr(settings, "LLM_BASE_URL", "") or "").strip().rstrip("/")
+        model = self._translate_model or (getattr(settings, "LLM_MODEL", "") or "").strip()
+        key = (getattr(settings, "LLM_API_KEY", "") or "").strip()
+        if not base or not model:
+            self._note_translate_error("面板未配置 LLM_BASE_URL / LLM_MODEL，跳过翻译")
+            return ""
+        payload = {
+            "model": model,
+            "temperature": 0.2,
+            "max_tokens": 1500,
+            "messages": [
+                {"role": "system",
+                 "content": "你是邮件翻译助手。把用户给出的邮件正文翻译成简体中文，只输出译文本身："
+                            "不要解释、不要加引号、不要总结，保留原有段落与换行。若内容已是中文，原样返回。"},
+                {"role": "user", "content": text[:self._translate_max_chars]},
+            ],
+        }
+        try:
+            import requests  # 面板自带；延迟导入，避免影响插件加载
+            resp = requests.post(
+                f"{base}/chat/completions",
+                json=payload,
+                headers={"Authorization": f"Bearer {key}",
+                         "Content-Type": "application/json"},
+                timeout=TRANSLATE_TIMEOUT,
+            )
+            if resp.status_code != 200:
+                self._note_translate_error(f"HTTP {resp.status_code}：{(resp.text or '')[:120]}")
+                return ""
+            data = resp.json()
+            out = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+            out = out.strip()
+            if not out:
+                self._note_translate_error("模型返回空译文")
+                return ""
+            self._last_translate_error = ""
+            return out
+        except Exception as err:  # noqa: BLE001
+            self._note_translate_error(f"{type(err).__name__}: {err}")
+            return ""
+
+    def __attach_translation(self, item: dict) -> None:
+        """给邮件补 translated 字段；失败就保持原样，绝不影响主流程。"""
+        if not self._translate:
+            return
+        translated = self.__translate_text(item.get("body") or "")
+        if translated:
+            item["translated"] = translated[:BODY_KEEP]
+
     def __notify_one(self, item: dict) -> None:
         """推一条通知。"""
         if not self._notify:
             return
         body = item.get("body") or ""
-        excerpt = body[:self._body_chars]
-        if len(body) > self._body_chars:
+        translated = item.get("translated") or ""
+        # 有译文时优先展示译文摘要，原文留在详情页
+        source = translated or body
+        excerpt = source[:self._body_chars]
+        if len(source) > self._body_chars:
             excerpt += "…"
+        head = "🤖 AI 译文：" if translated else ""
+        tail = "（全文与原文请到插件详情页查看）" if translated else "（全文请到插件详情页查看）"
         text = (
             f"发件人：{item.get('from') or '（未知）'}\n"
             f"时间：{item.get('date') or item.get('received')}\n"
             f"{'─' * 18}\n"
-            f"{excerpt}\n\n"
-            f"（全文请到插件详情页查看）"
+            f"{head}{excerpt}\n\n"
+            f"{tail}"
         )
         try:
             self.post_message(
