@@ -890,7 +890,7 @@ class StrmEmptyDirMonitor(_PluginBase):
     # 插件图标
     plugin_icon = "world.png"
     # 插件版本
-    plugin_version = "2.0.1"
+    plugin_version = "2.0.2"
     # 插件作者
     plugin_author = "Desire5864"
     # 作者主页
@@ -1081,21 +1081,30 @@ class StrmEmptyDirMonitor(_PluginBase):
     @_api_envelope
     def api_scan(self) -> Dict[str, Any]:
         """API：立即扫描一次空目录（只读）。"""
-        result = self.check(manual=True, with_115=False)
-        return {"success": True, "data": result or {}}
+        result = self.check(manual=True, with_115=False) or {}
+        msg = (f"空目录扫描完成：死树 {result.get('dead_root_total', 0)} 个，"
+               f"目录 {result.get('total_dirs', 0)}，耗时 {result.get('cost', 0)}s")
+        return {"success": True, "message": msg, "data": result}
 
     @_api_envelope
     def api_check115(self) -> Dict[str, Any]:
         """API：立即执行一次 115 分享检测（只读，不清理）。"""
-        result = self.check_115(manual=True)
-        return {"success": True, "data": result or {}}
+        result = self.check_115(manual=True) or {}
+        msg = (f"115 检测完成：分享 {result.get('share_total', 0)} 个，"
+               f"失效 {result.get('share_invalid', 0)} 个，"
+               f"涉及 {result.get('strm_invalid', 0)} 个 strm")
+        return {"success": True, "message": msg, "data": result}
 
     @_api_envelope
     def api_inspect(self) -> Dict[str, Any]:
         """API：组合巡检 —— 先检测 115 链接，再检查空文件夹。"""
-        check = self.check_115(manual=True)
-        scan = self.check(manual=True, with_115=False)
-        return {"success": True, "data": {"check115": check or {}, "scan": scan or {}}}
+        check = self.check_115(manual=True) or {}
+        scan = self.check(manual=True, with_115=False) or {}
+        msg = (f"巡检完成：115 失效分享 {check.get('share_invalid', 0)} 个 / "
+               f"失效 strm {check.get('strm_invalid', 0)} 个；"
+               f"空目录死树 {scan.get('dead_root_total', 0)} 个")
+        return {"success": True, "message": msg,
+                "data": {"check115": check, "scan": scan}}
 
     @_api_envelope
     def api_clean(self, path: str = "", all: str = "", apikey: str = "") -> Dict[str, Any]:
@@ -1106,7 +1115,10 @@ class StrmEmptyDirMonitor(_PluginBase):
         :param apikey: 面板事件回调自动带上的鉴权参数
         :return: 清理结果
         """
-        return self.clean(path=path, clean_all=str(all) in ("1", "true", "True"))
+        res = self.clean(path=path, clean_all=str(all) in ("1", "true", "True")) or {}
+        return {"success": bool(res.get("success", True)),
+                "message": res.get("summary") or "清理完成",
+                "data": res}
 
     @_api_envelope
     def api_clean_invalid(self, key: str = "", all: str = "", apikey: str = "") -> Dict[str, Any]:
@@ -1117,7 +1129,10 @@ class StrmEmptyDirMonitor(_PluginBase):
         :param apikey: 面板事件回调自动带上的鉴权参数
         :return: 处理结果
         """
-        return self.clean_invalid(key=key, clean_all=str(all) in ("1", "true", "True"))
+        res = self.clean_invalid(key=key, clean_all=str(all) in ("1", "true", "True")) or {}
+        return {"success": bool(res.get("success", True)),
+                "message": res.get("summary") or "清理完成",
+                "data": res}
 
     # ------------------------------------------------------------- 表单与页面
 
@@ -1328,6 +1343,14 @@ class StrmEmptyDirMonitor(_PluginBase):
                     f"（并发 {self._check_concurrency}） ｜ "
                     f"清理模式 {'预览（不删）' if self._dry_run else '实际执行'}",
         }})
+
+        if self._dry_run:
+            page.append({"component": "VAlert", "props": {
+                "type": "warning", "variant": "tonal", "class": "mb-2",
+                "text": "⚠️ 当前为「预览模式（不删）」：点「清理失效」「清理空目录」只会写一条预览记录，"
+                        "不会移动或删除任何文件。要真正清理，请到插件配置里关闭「清理时只预览不删除」"
+                        "并保存，然后重新打开本页（或点插件重载）再点清理。",
+            }})
 
         if not self._enabled:
             page.append({"component": "VAlert", "props": {
@@ -2055,6 +2078,7 @@ def _scan_btn() -> dict:
             "api": f"plugin/{_PLUGIN_ID}/scan",
             "method": "get",
             "params": {"apikey": settings.API_TOKEN},
+            "feedback": "all",
         }},
     }
 
@@ -2070,6 +2094,7 @@ def _inspect_btn() -> dict:
             "api": f"plugin/{_PLUGIN_ID}/inspect",
             "method": "get",
             "params": {"apikey": settings.API_TOKEN},
+            "feedback": "all",
         }},
     }
 
@@ -2086,6 +2111,7 @@ def _check115_btn(enabled: bool) -> dict:
             "api": f"plugin/{_PLUGIN_ID}/check115",
             "method": "get",
             "params": {"apikey": settings.API_TOKEN},
+            "feedback": "all",
         }},
     }
 
@@ -2102,6 +2128,7 @@ def _clean_invalid_btn(count: int) -> dict:
             "api": f"plugin/{_PLUGIN_ID}/clean_invalid",
             "method": "get",
             "params": {"apikey": settings.API_TOKEN, "all": "1"},
+            "feedback": "all",
         }},
     }
 
@@ -2118,6 +2145,7 @@ def _clean_all_btn(count: int) -> dict:
             "api": f"plugin/{_PLUGIN_ID}/clean",
             "method": "get",
             "params": {"apikey": settings.API_TOKEN, "all": "1"},
+            "feedback": "all",
         }},
     }
 
@@ -2174,6 +2202,7 @@ def _dead_row(path: str, info: Dict[str, Any]) -> dict:
                     "api": f"plugin/{_PLUGIN_ID}/clean",
                     "method": "get",
                     "params": {"apikey": settings.API_TOKEN, "path": path},
+                    "feedback": "all",
                 }},
             },
         ],
@@ -2287,6 +2316,7 @@ def _share_row(info: Dict[str, Any]) -> dict:
                     "api": f"plugin/{_PLUGIN_ID}/clean_invalid",
                     "method": "get",
                     "params": {"apikey": settings.API_TOKEN, "key": info.get("key", "")},
+                    "feedback": "all",
                 }},
             },
         ],
