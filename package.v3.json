@@ -354,11 +354,12 @@
     "description": "CloudDrive2目录移动后自动触发NanShare增量重建并校验结果，失败自动重试。",
     "icon": "Cloudrive_A.png",
     "labels": "工具,CloudDrive",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "author": "Desire5864",
     "level": 1,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.0.1": "美化详情状态页：状态横幅、指标卡片与带标签的历史表格，新增「立即触发增量」按钮；状态/触发接口改用兼容面板按钮的鉴权。",
       "v1.0.0": "首版发布至 GitHub 仓库：替代原独立 cd2-move-patch 容器；接收 CD2 目录移动事件自动触发 NanShare 增量重建并确认执行结果，支持移入优先、失败自动重试与面板配置/状态页。"
     }
   }

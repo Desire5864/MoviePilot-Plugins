@@ -23,7 +23,7 @@ class Cd2MovePatch(_PluginBase):
     plugin_name = "CD2目录移动补丁"
     plugin_desc = "CloudDrive2目录移动后自动触发NanShare增量重建并校验结果，失败自动重试。"
     plugin_icon = "Cloudrive_A.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.0.1"
     plugin_author = "Desire5864"
     auth_level = 1
 
@@ -318,14 +318,14 @@ class Cd2MovePatch(_PluginBase):
                 "path": "/status",
                 "endpoint": self.api_status,
                 "methods": ["GET"],
-                "auth": "apikey",
+                "auth": "bear",
                 "summary": "查询插件运行状态",
             },
             {
                 "path": "/trigger",
                 "endpoint": self.api_trigger,
                 "methods": ["POST"],
-                "auth": "apikey",
+                "auth": "bear",
                 "summary": "手动立即触发一次增量",
             },
         ]
@@ -465,7 +465,6 @@ class Cd2MovePatch(_PluginBase):
         ]
         defaults = {
             "enabled": False,
-            "notify_on_fail": False,
             "ns_base": "http://192.168.3.36:8115",
             "ns_user": "admin",
             "ns_pass": "",
@@ -483,67 +482,170 @@ class Cd2MovePatch(_PluginBase):
 
     def get_page(self) -> List[dict]:
         st = self.api_status()
-        status_text = [
-            f"启用状态：{'运行中' if st['enabled'] else '已停用'}",
-            f"当前执行中：{'是' if st['busy'] else '否'}   待处理事件：{'是' if st['pending'] else '否'}   冷却剩余：{st['cooldown_left_s']} 秒",
-            f"连续失败次数：{st['fail_streak']}",
-            f"最近成功：{st['last_ok'] or '暂无'}",
-            f"最近失败：{st['last_error'] or '无'}",
-            f"监听前缀：{', '.join(st['watch_prefixes'])}   任务 path_id：{st['path_id']}",
-            "手动立即触发接口：POST /api/v1/plugin/Cd2MovePatch/trigger（携带 X-API-KEY）",
-        ]
-        rows = []
-        for h in st["history"]:
-            rows.append(
-                {
-                    "component": "VListItem",
-                    "props": {
-                        "title": h["time"] + "  [" + h["kind"] + "]",
-                        "subtitle": h["text"],
-                    },
-                }
-            )
-        if not rows:
-            rows.append({"component": "VListItem", "props": {"title": "暂无触发记录"}})
+        fail_streak = int(st.get("fail_streak") or 0)
+        busy = bool(st.get("busy"))
+        pending = bool(st.get("pending"))
+        cooldown = int(st.get("cooldown_left_s") or 0)
 
-        return [
-            {
-                "component": "VRow",
-                "content": [
-                    {
-                        "component": "VCol",
-                        "props": {"cols": 12},
-                        "content": [
-                            {
-                                "component": "VCard",
-                                "content": [
-                                    {"component": "VCardTitle", "props": {"text": "运行状态"}},
-                                    {
-                                        "component": "VCardText",
-                                        "content": [
-                                            {"component": "div", "props": {"text": t}} for t in status_text
-                                        ],
-                                    },
-                                ],
-                            }
-                        ],
-                    },
-                    {
-                        "component": "VCol",
-                        "props": {"cols": 12},
-                        "content": [
-                            {
-                                "component": "VCard",
-                                "content": [
-                                    {"component": "VCardTitle", "props": {"text": "最近记录（最新在前）"}},
-                                    {
-                                        "component": "VCardText",
-                                        "content": [{"component": "VList", "props": {"density": "compact"}, "content": rows}],
-                                    },
-                                ],
-                            }
-                        ],
-                    },
-                ],
-            }
+        # 1. 顶部状态横幅
+        if not st["enabled"]:
+            banner_type, banner_text = "warning", "插件已停用：不会响应 CD2 目录移动事件（可在右下角配置中开启）"
+        elif fail_streak >= 3:
+            banner_type = "error"
+            banner_text = f"连续失败 {fail_streak} 次，请查看下方最近失败原因"
+        elif busy:
+            banner_type, banner_text = "info", "正在执行增量重建：已入队任务，正在等待执行结果…"
+        elif pending:
+            banner_type = "info"
+            banner_text = "有待处理的目录移动事件，等待去抖/冷却结束后自动触发"
+        else:
+            banner_type, banner_text = "success", "运行正常：监听目录移动事件，当前空闲"
+
+        # 2. 四个概览指标卡
+        if not st["enabled"]:
+            state_val, state_color = "已停用", "text-medium-emphasis"
+        elif busy:
+            state_val, state_color = "执行中", "text-info"
+        elif pending:
+            state_val, state_color = "待触发", "text-warning"
+        else:
+            state_val, state_color = "空闲", "text-success"
+
+        cooldown_val = f"{cooldown} 秒" if cooldown > 0 else "无冷却"
+        fail_color = "text-error" if fail_streak else ("text-warning" if st.get("last_error") else "text-success")
+        cfg = st.get("config") or {}
+        cards = [
+            ("当前状态", state_val, state_color, f"事件监听 {'开启' if st['enabled'] else '关闭'}"),
+            ("冷却剩余", cooldown_val, "", "冷却期移入优先 ≤" + f"{int(cfg.get('priority_wait') or 0)} 秒"),
+            ("连续失败", str(fail_streak), fail_color, "状态良好" if not fail_streak else "请留意重试记录"),
+            ("去抖 / 冷却", f"{int(cfg.get('debounce') or 0)}s / {int(cfg.get('cooldown') or 0)}s", "", f"最多尝试 {cfg.get('max_attempts') or 0} 次"),
         ]
+        card_cols = []
+        for title, value, vclass, sub in cards:
+            card_cols.append({
+                "component": "VCol",
+                "props": {"cols": 6, "md": 3},
+                "content": [{
+                    "component": "VCard",
+                    "props": {"variant": "tonal", "class": "mb-2"},
+                    "content": [{
+                        "component": "VCardText",
+                        "content": [
+                            {"component": "div", "props": {"class": "text-caption text-medium-emphasis mb-1"}, "text": title},
+                            {"component": "div", "props": {"class": ("text-h6 font-weight-bold " + vclass).strip()}, "text": value},
+                            {"component": "div", "props": {"class": "text-caption text-medium-emphasis mt-1"}, "text": sub},
+                        ],
+                    }],
+                }],
+            })
+
+        # 3. 任务与最近结果信息
+        info_pairs = [
+            ("监听路径前缀", "、".join(st.get("watch_prefixes") or []) or "-"),
+            ("NanShare 任务", f"{st.get('ns_base') or '-'}（path_id: {st.get('path_id') or '-'}）"),
+            ("最近成功", st.get("last_ok") or "暂无记录"),
+            ("最近失败", st.get("last_error") or "无"),
+        ]
+        info_rows = []
+        for k, v in info_pairs:
+            info_rows.append({
+                "component": "div",
+                "props": {"class": "mb-1", "style": "display:flex;gap:12px;"},
+                "content": [
+                    {"component": "span", "props": {"class": "text-medium-emphasis", "style": "flex:0 0 84px;"}, "text": k},
+                    {"component": "span", "props": {"style": "flex:1;word-break:break-all;"}, "text": str(v)},
+                ],
+            })
+
+        # 4. 触发历史表格
+        kind_map = {
+            "ok": ("成功", "success"),
+            "fail": ("失败", "error"),
+            "retry": ("重试中", "warning"),
+            "warn": ("警告", "warning"),
+            "enqueue": ("已入队", "info"),
+            "auth": ("重新登录", "grey"),
+        }
+        body_rows = []
+        hist = st.get("history") or []
+        for h in hist[:20]:
+            label, color = kind_map.get(h.get("kind"), (str(h.get("kind") or "-"), "grey"))
+            txt = str(h.get("text") or "").replace("done: ", "")
+            body_rows.append({
+                "component": "tr",
+                "content": [
+                    {"component": "td", "props": {"style": "white-space:nowrap;width:170px;"}, "text": h.get("time") or "-"},
+                    {
+                        "component": "td",
+                        "props": {"style": "width:84px;"},
+                        "content": [{"component": "VChip", "props": {"size": "x-small", "color": color, "variant": "tonal"}, "text": label}],
+                    },
+                    {"component": "td", "props": {"style": "word-break:break-all;"}, "text": txt},
+                ],
+            })
+        if not body_rows:
+            body_rows.append({
+                "component": "tr",
+                "content": [{"component": "td", "props": {"colspan": 3, "class": "text-medium-emphasis text-center py-4"}, "text": "暂无触发记录"}],
+            })
+
+        table_card = {
+            "component": "VCard",
+            "props": {"variant": "outlined", "class": "mb-1"},
+            "content": [
+                {"component": "VCardTitle", "props": {"class": "text-subtitle-1"}, "text": f"触发记录（最新 {min(len(hist), 20)} 条 / 内存共 {len(hist)} 条）"},
+                {
+                    "component": "VCardText",
+                    "props": {"class": "pa-0"},
+                    "content": [{
+                        "component": "VTable",
+                        "props": {"density": "compact"},
+                        "content": [
+                            {"component": "thead", "content": [{"component": "tr", "content": [
+                                {"component": "th", "text": "时间"},
+                                {"component": "th", "text": "结果"},
+                                {"component": "th", "text": "内容"},
+                            ]}]},
+                            {"component": "tbody", "content": body_rows},
+                        ],
+                    }],
+                },
+            ],
+        }
+
+        cols = [
+            {"component": "VCol", "props": {"cols": 12}, "content": [
+                {"component": "VAlert", "props": {"type": banner_type, "variant": "tonal", "density": "comfortable", "text": banner_text}},
+            ]},
+        ]
+        if fail_streak > 0 and st.get("last_error"):
+            cols.append({"component": "VCol", "props": {"cols": 12, "class": "pt-0"}, "content": [
+                {"component": "VAlert", "props": {"type": "error", "variant": "tonal", "density": "compact", "text": f"最近失败：{st['last_error']}"}},
+            ]})
+        cols.append({"component": "VCol", "props": {"cols": 12, "class": "pb-0"}, "content": [
+            {
+                "component": "VBtn",
+                "props": {"size": "small", "color": "primary", "variant": "flat", "prepend-icon": "mdi-refresh", "class": "mr-2 mb-1"},
+                "text": "立即触发增量",
+                "events": {"click": {"api": "plugin/Cd2MovePatch/trigger", "method": "post", "feedback": "all"}},
+            },
+        ]})
+        cols.extend(card_cols)
+
+        return [{
+            "component": "VRow",
+            "props": {"class": "ma-0"},
+            "content": cols + [
+                {"component": "VCol", "props": {"cols": 12}, "content": [
+                    {
+                        "component": "VCard",
+                        "props": {"variant": "outlined", "class": "mb-3"},
+                        "content": [
+                            {"component": "VCardTitle", "props": {"class": "text-subtitle-1"}, "text": "任务信息"},
+                            {"component": "VCardText", "content": info_rows},
+                        ],
+                    },
+                ]},
+                {"component": "VCol", "props": {"cols": 12}, "content": [table_card]},
+            ],
+        }]
